@@ -614,21 +614,39 @@ window.__quizSync={key:KEY,getStore:function(){return store;},applyStore:functio
 <script>
 (function(){
 'use strict';
+/* sync v2.1: 低频批量上传（至少间隔60s + 停顿25s后上传）+ 内容未变不 PATCH + 403/429 按重置时间自动重试 */
 var TOKEN_KEY='quizsync_gh_token', GIST_KEY='quizsync_gist_id', FILE_NAME='quiz-progress.json', GIST_DESC='quiz-sync-v1';
-var syncBusy=false, syncTimer=null;
+var syncBusy=false, syncTimer=null, lastAttempt=0, retryDelay=0, pendingDirty=false, selfSaving=false, lastOk=0;
+var rateRemaining=null, rateReset=0;
+var MIN_GAP=60000, IDLE_WAIT=25000;
 function getToken(){ try{ return localStorage.getItem(TOKEN_KEY)||''; }catch(e){ return ''; } }
-function appIdOf(key){ if(key.indexOf('jckj')===0) return 'kuaiji'; if(key.indexOf('yuwen')===0) return 'yuwen'; if(key.indexOf('szfg')===0) return 'sixiu'; return 'app'; }
+function appIdOf(key){ if(key.indexOf('jckj')===0) return 'kuaiji'; if(key.indexOf('yuwen')===0) return 'yuwen'; if(key.indexOf('szfg')===0) return 'sixiu'; if(key.indexOf('guanli')===0) return 'guanli'; return 'app'; }
 function hhmm(){ var d=new Date(); function p(n){return (n<10?'0':'')+n;} return p(d.getHours())+':'+p(d.getMinutes()); }
 function setCloudLabel(txt, bad){ var b=document.getElementById('btnCloud'); if(b){ b.textContent=txt; b.style.color=bad?'#c62f2f':''; b.style.borderColor=bad?'#e05252':''; } }
+function fmtWait(sec){ if(sec>=90){ return Math.round(sec/60)+'分钟'; } return Math.max(1,Math.round(sec))+'秒'; }
+function parseErr(res, text){
+  var msg=''; try{ var j=JSON.parse(text); msg=j.message||''; }catch(e){ msg=text||''; }
+  var rem=res.headers.get('X-RateLimit-Remaining');
+  var reset=parseInt(res.headers.get('X-RateLimit-Reset')||'0',10);
+  var ra=parseInt(res.headers.get('Retry-After')||'0',10);
+  if(msg.indexOf('rate limit')>=0 || msg.indexOf('secondary')>=0 || res.status===429 || res.status===403){
+    var wait=ra>0?ra:60;
+    if(reset>0){ var w2=reset-Math.floor(Date.now()/1000)+3; if(w2>wait){ wait=w2; } }
+    if(wait<10) wait=10;
+    return {kind:'LIMIT', retry:wait, msg:msg||('无权限或触发限制('+res.status+')')};
+  }
+  return {kind:'HTTP', msg:(msg||('GitHub API '+res.status))};
+}
 function gh(method, path, body){
   var headers={'Accept':'application/vnd.github+json','Content-Type':'application/json'};
   if(getToken()) headers['Authorization']='Bearer '+getToken();
   return fetch('https://api.github.com'+path,{method:method,headers:headers,body:body?JSON.stringify(body):undefined}).then(function(res){
-    if(res.status===401) throw new Error('BAD_TOKEN');
-    if(res.status===403){ return res.text().then(function(t){ throw new Error('无权限或触发限制('+res.status+')'); }); }
     if(res.status===404) return null;
-    if(!res.ok) throw new Error('GitHub API '+res.status);
-    return res.json();
+    if(res.ok) return res.json();
+    return res.text().then(function(t){
+      if(res.status===401) throw {kind:'BAD_TOKEN'};
+      throw parseErr(res,t);
+    });
   });
 }
 function ensureGist(){
@@ -641,7 +659,7 @@ function ensureGist(){
         for(var i=0;i<list.length;i++){ if(list[i].description===GIST_DESC && list[i].files && list[i].files[FILE_NAME]){ try{ localStorage.setItem(GIST_KEY,list[i].id); }catch(e){} return list[i].id; } }
       }
       return gh('POST','/gists',{description:GIST_DESC,public:false,files:{'quiz-progress.json':{content:'{"v":1,"apps":{}}'}}}).then(function(g){
-        if(!g || !g.id) throw new Error('创建同步库失败');
+        if(!g || !g.id) throw {kind:'HTTP', msg:'创建同步库失败'};
         try{ localStorage.setItem(GIST_KEY,g.id); }catch(e){}
         return g.id;
       });
@@ -657,7 +675,15 @@ function readRemote(gid){
   });
 }
 function writeRemote(gid, all){
-  return gh('PATCH','/gists/'+gid,{files:{'quiz-progress.json':{content:JSON.stringify(all)}}}).then(function(g){ if(!g) throw new Error('保存同步库失败'); return true; });
+  var headers={'Accept':'application/vnd.github+json','Content-Type':'application/json'};
+  if(getToken()) headers['Authorization']='Bearer '+getToken();
+  return fetch('https://api.github.com/gists/'+gid,{method:'PATCH',headers:headers,body:JSON.stringify({files:{'quiz-progress.json':{content:JSON.stringify(all)}}})}).then(function(res){
+    var rem=res.headers.get('X-RateLimit-Remaining'); if(rem!==null){ var n=parseInt(rem,10); if(!isNaN(n)) rateRemaining=n; }
+    var rst=res.headers.get('X-RateLimit-Reset'); if(rst){ var rv=parseInt(rst,10); if(!isNaN(rv)) rateReset=rv*1000; }
+    if(res.ok) return res.json();
+    if(res.status===404) return null;
+    return res.text().then(function(t){ if(res.status===401) throw {kind:'BAD_TOKEN'}; throw parseErr(res,t); });
+  }).then(function(g){ if(!g) throw {kind:'HTTP', msg:'保存同步库失败'}; return true; });
 }
 function mergeSlice(a,b){
   a=a||{}; b=b||{};
@@ -703,7 +729,7 @@ function mergeSlice(a,b){
   out.bookPos=Math.max(a.bookPos||0, b.bookPos||0);
   return out;
 }
-function mergeStore(local, remote, key){
+function mergeStore(local, remote){
   if(!remote) return local;
   var out=JSON.parse(JSON.stringify(local));
   out.banks=out.banks||{};
@@ -715,13 +741,20 @@ function mergeStore(local, remote, key){
   out.savedAt=Math.max(local.savedAt||0, remote.savedAt||0);
   return out;
 }
+function noSaved(s){ var c=JSON.parse(JSON.stringify(s)); delete c.savedAt; return JSON.stringify(c); }
+function scheduleSync(delay){
+  if(syncTimer){ clearTimeout(syncTimer); syncTimer=null; }
+  syncTimer=setTimeout(function(){ syncTimer=null; syncNow({rerender:false}); }, Math.max(0,delay));
+}
 function syncNow(opts){
   opts=opts||{};
-  if(syncBusy){ return Promise.resolve(false); }
   var h=window.__quizSync;
   if(!h) return Promise.resolve(false);
+  if(syncBusy){ if(opts.manual) alert('正在同步，请稍候…'); return Promise.resolve(false); }
   if(!getToken()){ setCloudLabel('☁ 云同步'); return Promise.resolve(false); }
-  syncBusy=true; setCloudLabel('☁ 同步中…');
+  syncBusy=true; pendingDirty=false; lastAttempt=Date.now();
+  if(syncTimer){ clearTimeout(syncTimer); syncTimer=null; }
+  setCloudLabel('☁ 同步中…');
   var gid=null, app=appIdOf(h.key);
   return ensureGist().then(function(id){
     gid=id;
@@ -730,28 +763,56 @@ function syncNow(opts){
     if(!all || typeof all!=='object') all={v:1,apps:{}};
     if(!all.apps) all.apps={};
     var local=h.getStore();
-    var merged=mergeStore(local, all.apps[app], h.key);
+    var remoteStore=all.apps[app]||null;
+    var merged=mergeStore(local, remoteStore);
     h.applyStore(merged);
-    h.saveLocal();
+    selfSaving=true;
+    try{ h.saveLocal(); }finally{ selfSaving=false; }
     all.v=1; all.apps[app]=merged;
+    if(remoteStore && noSaved(remoteStore)===noSaved(merged)){ return {skipped:true}; }
     return writeRemote(gid, all);
   }).then(function(){
     try{ h.refresh(); if(opts.rerender) h.rerender(); }catch(e){}
+    retryDelay=0; lastOk=Date.now();
     setCloudLabel('☁ 已同步 '+hhmm());
     syncBusy=false;
+    if(pendingDirty){ pendingDirty=false; scheduleSync(2000); }
     return true;
   }).catch(function(err){
     syncBusy=false;
-    var msg=(err&&err.message)||'网络错误';
-    if(msg==='BAD_TOKEN'){ try{ localStorage.removeItem(TOKEN_KEY); }catch(e){} setCloudLabel('☁ 令牌失效，点此重填', true); if(opts.manual) alert('同步令牌无效或已过期，请点击按钮重新填写。'); }
-    else { setCloudLabel('☁ 同步失败，点此重试', true); if(opts.manual) alert('云同步失败：'+msg); }
+    err=err||{};
+    var kind=err.kind||'ERR';
+    if(kind==='BAD_TOKEN'){
+      try{ localStorage.removeItem(TOKEN_KEY); }catch(e){}
+      setCloudLabel('☁ 令牌失效，点此重填', true);
+      if(opts.manual) alert('同步令牌无效或已过期，请点击按钮重新填写。');
+    } else if(kind==='LIMIT'){
+      var wait = err.retry ? err.retry*1000 : Math.min(retryDelay ? retryDelay*2 : 30000, 300000);
+      retryDelay = Math.max(15000, wait);
+      setCloudLabel('☁ 同步受限，'+fmtWait(retryDelay/1000)+'后自动重试', true);
+      if(opts.manual) alert('云同步暂时受限（GitHub 限制每小时同步次数）。\n本地进度已保存，'+fmtWait(retryDelay/1000)+'后会自动重试，无需操作。');
+      scheduleSync(retryDelay);
+      pendingDirty=false;
+    } else {
+      retryDelay = Math.min(retryDelay ? retryDelay*2 : 15000, 120000);
+      setCloudLabel('☁ 网络异常，'+fmtWait(retryDelay/1000)+'后重试', true);
+      if(opts.manual) alert('云同步失败：'+(err.msg||'网络异常')+'\n本地进度已保存，稍后会自动重试。');
+      scheduleSync(retryDelay);
+      pendingDirty=false;
+    }
     return false;
   });
 }
 window.__quizCloudDirty=function(){
-  if(syncBusy || !getToken()) return;
-  if(syncTimer) clearTimeout(syncTimer);
-  syncTimer=setTimeout(function(){ syncTimer=null; syncNow({rerender:false}); }, 1500);
+  if(selfSaving) return;
+  if(!getToken()) return;
+  if(syncBusy){ pendingDirty=true; return; }
+  if(retryDelay>0){ pendingDirty=true; return; }
+  var gap = MIN_GAP;
+  if(rateRemaining!==null && rateRemaining<=5){ gap = Math.max(gap, 300000); }
+  if(rateRemaining===0 && rateReset>Date.now()){ gap = Math.max(gap, rateReset-Date.now()+3000); }
+  var wait=Math.max(IDLE_WAIT, gap-(Date.now()-lastAttempt));
+  scheduleSync(wait);
 };
 function init(){
   try{
@@ -768,16 +829,21 @@ function init(){
         if(!t) return;
         localStorage.setItem(TOKEN_KEY, t.trim());
       }
+      retryDelay=0;
       syncNow({manual:true, rerender:true});
     });
   }
   document.documentElement.setAttribute('data-quiz-sync','ready');
   if(getToken()) setTimeout(function(){ syncNow({rerender:true}); }, 500);
-  document.addEventListener('visibilitychange', function(){ if(document.visibilityState==='visible' && getToken() && !syncBusy) syncNow({rerender:false}); });
-  window.addEventListener('online', function(){ if(getToken() && !syncBusy) syncNow({rerender:false}); });
+  document.addEventListener('visibilitychange', function(){
+    if(document.visibilityState==='visible'){ if(getToken() && !syncBusy && retryDelay===0) syncNow({rerender:false}); }
+    else { if(getToken() && !syncBusy && retryDelay===0 && pendingDirty) syncNow({rerender:false}); }
+  });
+  window.addEventListener('online', function(){ if(getToken() && !syncBusy){ retryDelay=0; syncNow({rerender:false}); } });
 }
 if(document.readyState==='loading') document.addEventListener('DOMContentLoaded', init); else init();
 })();
+
 </script>
 </body>
 </html>
